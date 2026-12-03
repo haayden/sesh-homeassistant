@@ -25,8 +25,8 @@ except ImportError as err:  # no Bluetooth libraries in this install: the panel 
     logging.getLogger(__name__).info("Sesh panel without Home Assistant's Bluetooth: %s", err)
     ble = None
 
-PLATFORMS = [Platform.SENSOR, Platform.EVENT]
-VERSION = "0.3.0"
+PLATFORMS = [Platform.SENSOR, Platform.EVENT, Platform.BUTTON, Platform.SWITCH]
+VERSION = "0.4.0"
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 type SeshConfigEntry = ConfigEntry[SeshCoordinator]
@@ -44,7 +44,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
 
     hass.services.async_register(DOMAIN, "send_cheers", send_cheers, schema=vol.Schema({vol.Required("to"): cv.string}))
     if ble:
-        ble.async_setup(hass)
+        hass.async_create_task(ble.async_setup(hass).start(), "sesh rigs")
     await hass.http.async_register_static_paths(
         [StaticPathConfig("/sesh_panel", str(Path(__file__).parent / "frontend"), cache_headers=False)]
     )

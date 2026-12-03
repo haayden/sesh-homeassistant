@@ -64,6 +64,11 @@ class FakeRig:
 @pytest.fixture
 def radio():
     rigs = {}
+    rigs["heard"] = heard = {}
+
+    def watch(hass, cb, matcher, mode):
+        heard[matcher["address"]] = cb
+        return lambda: heard.pop(matcher["address"], None)
 
     async def connect(client_class, device, name, disconnected_callback=None, **kw):
         rigs[device.address] = FakeRig(disconnected_callback)
@@ -81,6 +86,7 @@ def radio():
         patch.object(ble.bluetooth, "async_ble_device_from_address", side_effect=lambda h, a, connectable: SimpleNamespace(address=a)),
         patch.object(ble.bluetooth, "async_last_service_info", side_effect=lambda h, a, connectable: next(i for i in seen if i.address == a)),
         patch.object(ble.bleak_retry_connector, "establish_connection", side_effect=connect),
+        patch.object(ble.bluetooth, "async_register_callback", side_effect=watch),
     ):
         yield rigs
 
@@ -88,8 +94,9 @@ def radio():
 @pytest.fixture
 async def ws(hass: HomeAssistant, hass_ws_client):
     hass.config.components.add("bluetooth")
-    ble.async_setup(hass)
+    bridge = ble.async_setup(hass)
     client = await hass_ws_client(hass)
+    client.bridge = bridge
     events = []
 
     async def call(cmd, **args):
@@ -172,6 +179,7 @@ async def test_a_dropped_rig_tells_the_page(hass, ws, radio):
 async def test_the_rig_is_let_go_when_the_last_panel_closes(hass, ws, radio):
     await ws.send_json_auto_id({"type": "sesh/ble/subscribe"})
     sub = (await ws.receive_json())["id"]
+    await ws.bridge.set_stay(False)
     await ws.call("connect", device=RIG)
     await ws.send_json_auto_id({"type": "unsubscribe_events", "subscription": sub})
     await ws.receive_json()
@@ -191,3 +199,118 @@ async def test_no_bluetooth_in_home_assistant(hass, hass_ws_client):
     assert (await client.receive_json())["result"] == {"available": False, "scanners": 0}
     await client.send_json_auto_id({"type": "sesh/ble", "cmd": "scan"})
     assert (await client.receive_json())["error"]["code"] == "NotSupportedError"
+
+
+# The rigs repo's worked example: preset 3, light 12, heating, auto-off 15, 500 F, haptic on, extend 1, brightness 60.
+HEATING = bytes.fromhex("a91400030000 0caa0f0e01f40f1baa0157003ca9".replace(" ", ""))
+IDLE = HEATING[:7] + bytes(1) + HEATING[8:]
+
+
+async def test_a_switch_stays_with_home_assistant_and_the_buttons_work(hass, ws, radio):
+    bridge = ws.bridge
+    await ws.send_json_auto_id({"type": "sesh/ble/subscribe"})
+    sub = (await ws.receive_json())["id"]
+    await ws.call("connect", device=RIG)
+    rig = radio[RIG]
+    assert await bridge.switch_rigs() == {RIG: "Switch 2"}
+    assert RX in rig.listeners  # followed without the page asking
+
+    # The panel closes: the rig is kept.
+    await ws.send_json_auto_id({"type": "unsubscribe_events", "subscription": sub})
+    await ws.receive_json()
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=ble.RELEASE_AFTER_S + 1))
+    await hass.async_block_till_done()
+    assert rig.is_connected and bridge.connected(RIG)
+
+    # No status yet: nothing is sent.
+    with pytest.raises(ble.BleError):
+        await bridge.session(RIG, True)
+    assert rig.writes == []
+
+    rig.listeners[RX](None, bytearray(IDLE))
+    assert not bridge.heating(RIG)
+    await bridge.session(RIG, True)
+    # Every setting as the rig reported it, heater on, a fresh +10 s count. With response: the rig offers it.
+    assert rig.writes == [(TX, bytes.fromhex("b91400030000 0c000f0faaaa003c0000000000b9".replace(" ", "")), True)]
+    rig.listeners[RX](None, bytearray(HEATING))
+    assert bridge.heating(RIG)
+    await bridge.session(RIG, True)  # already heating: left alone
+    assert len(rig.writes) == 1
+    await bridge.session(RIG, False)
+    assert rig.writes[1] == (TX, bytes.fromhex("b91400030000 0c000f0f00aa013c0000000000b9".replace(" ", "")), True)
+
+    # A status too old to build a frame from.
+    with patch.object(ble.time, "monotonic", return_value=ble.time.monotonic() + ble.STALE_S + 1):
+        with pytest.raises(ble.BleError):
+            await bridge.session(RIG, False)
+
+
+async def test_a_switch_is_taken_back_when_it_wakes(hass, ws, radio):
+    bridge = ws.bridge
+    await ws.call("connect", device=RIG)
+    first = radio[RIG]
+    await first.disconnect()  # asleep
+    assert not bridge.connected(RIG)
+
+    radio["heard"][RIG](None, None)  # it advertises again
+    await hass.async_block_till_done()
+    again = radio[RIG]
+    assert again is not first and bridge.connected(RIG)
+    assert RX in again.listeners
+    (char, frame, _), = again.writes  # the clock frame, the rig's hello
+    assert char == TX and frame[0] == frame[-1] == 0xB1 and len(frame) == 9
+
+    # Let go from the page on purpose: not taken back behind its back.
+    await ws.call("disconnect", device=RIG)
+    radio["heard"][RIG](None, None)
+    await hass.async_block_till_done()
+    assert not bridge.connected(RIG)
+
+    # Stay connected off: nobody is listening for it any more.
+    await bridge.set_stay(False)
+    assert RIG not in radio["heard"]
+
+
+async def test_the_buttons_and_the_stay_connected_switch(hass, ws, radio):
+    from homeassistant.exceptions import HomeAssistantError
+
+    from custom_components.sesh import button, switch
+
+    bridge = ws.bridge
+    undo, made = [], []
+    coordinator = SimpleNamespace(config_entry=SimpleNamespace(entry_id="e1", title="quantum"))
+    entry = SimpleNamespace(entry_id="e1", runtime_data=coordinator, async_on_unload=undo.append)
+    with patch.object(button, "ble", ble, create=True), patch("custom_components.sesh.ble", ble):
+        await button.async_setup_entry(hass, entry, made.extend)
+        assert made == []  # no Switch known yet
+        await ws.call("connect", device=RIG)  # a new Switch: its buttons appear
+        await hass.async_block_till_done()
+        start, stop = made
+        assert (start.unique_id, stop.unique_id) == (f"{RIG}_start_dab", f"{RIG}_stop_dab")
+        assert start.available
+
+        with pytest.raises(HomeAssistantError):
+            await start.async_press()  # no status yet
+        radio[RIG].listeners[RX](None, bytearray(IDLE))
+        await start.async_press()
+        assert radio[RIG].writes[-1][1][10] == 0xAA
+        radio[RIG].listeners[RX](None, bytearray(HEATING))
+        await stop.async_press()
+        assert radio[RIG].writes[-1][1][10] == 0
+
+        # A second Sesh account adds no second set.
+        more = []
+        await button.async_setup_entry(hass, SimpleNamespace(entry_id="e2", async_on_unload=undo.append), more.extend)
+        assert more == []
+
+        await switch.async_setup_entry(hass, entry, made.extend)
+        stay = made[2]
+        stay.async_write_ha_state = lambda: None
+        assert stay.is_on
+        await stay.async_turn_off()
+        assert not bridge.stay and not stay.is_on
+        await stay.async_turn_on()
+        assert bridge.stay and RIG in radio["heard"]
+
+    await radio[RIG].disconnect()
+    assert not start.available

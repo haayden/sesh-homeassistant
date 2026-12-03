@@ -8,12 +8,19 @@ radio work, so the rig only has to be near one of those, not near the browser.
 
 A rig takes one connection, so every open panel shares it. When the last panel closes, the rig is
 let go after a short wait (long enough for a page reload) so a phone can have it again.
+
+A Dr. Dabber Switch is the exception while "Stay connected" is on (the default): Home Assistant
+keeps it, and takes it back whenever it wakes, so the Start dab and Stop dab buttons work with
+no panel open. Frames: part B of docs/PROTOCOL.md in the Sesh repo.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
+import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Callable
 
 import bleak_retry_connector
@@ -25,6 +32,7 @@ from bleak.exc import BleakError
 
 from homeassistant.components import bluetooth, websocket_api
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.storage import Store
 
@@ -49,6 +57,16 @@ PROPERTIES = {
     "reliableWrite": "reliable-write",
     "writableAuxiliaries": "writable-auxiliaries",
 }
+# A Switch's control service -> (write, notify). Switch 2, then Switch GO: same frames on both.
+SWITCHES = {
+    "0000fee7-0000-1000-8000-00805f9b34fb": ("0000fec1-0000-1000-8000-00805f9b34fb", "0000fec2-0000-1000-8000-00805f9b34fb"),
+    "55535343-fe7d-4ae5-8fa9-9fafd205e455": ("49535343-8841-43f4-a8d4-ecbe34729bb3", "49535343-1e4d-4bd9-ba61-23c647249616"),
+}
+STATUS, SETTINGS, CLOCK, ON = 0xA9, 0xB9, 0xB1, 0xAA
+# The settings frame rewrites everything, so it is only built from a status this fresh.
+STALE_S = 30
+DATA = f"{DOMAIN}_ble"
+SIGNAL_RIG = f"{DOMAIN}_switch_rig"
 COMMANDS = ("scan", "getDevices", "connect", "disconnect", "forget", "services", "characteristics", "read", "write", "notify")
 
 
@@ -65,6 +83,30 @@ class Link:
     client: BleakClient
     notifying: set[str] = field(default_factory=set)
     paired: bool = False
+    # A Switch: (service, write, notify), and the last status frame it pushed.
+    control: tuple[str, str, str] | None = None
+    status: bytes | None = None
+    status_at: float = 0.0
+
+
+def is_status(data: bytes) -> bool:
+    return len(data) >= 19 and data[0] == STATUS and 1 <= data[3] <= 5 and data[12] in (0x0F, 0x0C)
+
+
+def settings_frame(status: bytes, heat: bool) -> bytes:
+    """The full-state frame from the rig's own last status, with only the heater changed."""
+    f = bytearray(20)
+    f[0] = f[19] = SETTINGS
+    f[1] = 20
+    f[3] = status[3]  # preset
+    f[6] = status[6]  # light mode
+    f[8] = min(60, max(1, status[8] or 10))  # auto shut-off, minutes
+    f[9] = status[12]  # unit
+    f[10] = ON if heat else 0
+    f[11] = status[14]  # haptic
+    f[12] = 0 if heat else min(9, status[15])  # +10 s steps: a new dab starts from none
+    f[13] = min(100, status[18])  # brightness
+    return bytes(f)
 
 
 def matches(f: dict, info: bluetooth.BluetoothServiceInfoBleak) -> bool:
@@ -95,6 +137,13 @@ class Bridge:
         self._release: CALLBACK_TYPE | None = None
         self._store: Store[dict] = Store(hass, 1, f"{DOMAIN}.rigs")
         self._rigs: dict[str, str | None] | None = None
+        self._switches: set[str] = set()
+        self.stay = True
+        self._watching: dict[str, CALLBACK_TYPE] = {}
+        self._busy: set[str] = set()
+        # Rigs the page let go on purpose: not taken back until a panel connects them again.
+        self._paused: set[str] = set()
+        self._listeners: set[Callable[[], None]] = set()
 
     # ---- events to every open panel --------------------------------------------------------
 
@@ -132,7 +181,9 @@ class Bridge:
         self._release = None
         if self._subs:
             return
-        for address in list(self.links):
+        for address, link in list(self.links.items()):
+            if self.stay and link.control:
+                continue
             _LOG.debug("No Sesh panel open: letting %s go", address)
             await self._disconnect(address)
 
@@ -147,15 +198,19 @@ class Bridge:
         if cmd == "getDevices":
             return [{"id": a, "name": n} for a, n in (await self._remembered()).items()]
         if cmd == "connect":
+            self._paused.discard(msg["device"])
             return await self._connect(msg["device"])
         if cmd == "disconnect":
+            self._paused.add(msg["device"])
             return await self._disconnect(msg["device"])
         if cmd == "forget":
             await self._disconnect(msg["device"])
             rigs = await self._remembered()
-            if msg["device"] in rigs:
-                del rigs[msg["device"]]
-                await self._store.async_save({"rigs": rigs})
+            self._unwatch(msg["device"])
+            if msg["device"] in rigs or msg["device"] in self._switches:
+                rigs.pop(msg["device"], None)
+                self._switches.discard(msg["device"])
+                await self._save()
             return None
         if cmd == "services":
             return self._services(msg["device"], msg.get("service"))
@@ -190,8 +245,14 @@ class Bridge:
 
     async def _remembered(self) -> dict[str, str | None]:
         if self._rigs is None:
-            self._rigs = dict(((await self._store.async_load()) or {}).get("rigs", {}))
+            saved = (await self._store.async_load()) or {}
+            self._rigs = dict(saved.get("rigs", {}))
+            self._switches = set(saved.get("switches", []))
+            self.stay = saved.get("stay", True)
         return self._rigs
+
+    async def _save(self) -> None:
+        await self._store.async_save({"rigs": self._rigs or {}, "switches": sorted(self._switches), "stay": self.stay})
 
     async def _connect(self, address: str) -> None:
         link = self.links.get(address)
@@ -211,6 +272,7 @@ class Bridge:
                 return
             del self.links[address]
             self._emit({"type": "disconnected", "device": address})
+            self._changed()
 
         try:
             # Looked up now, not at import: Home Assistant swaps in its proxy-aware client when its
@@ -220,13 +282,26 @@ class Bridge:
             )
         except (BleakError, TimeoutError) as e:
             raise BleError("NetworkError", f"Couldn't connect through Home Assistant: {e}") from e
-        self.links[address] = Link(client)
+        link = self.links[address] = Link(client)
         rigs = await self._remembered()
-        if address not in rigs or (name and rigs[address] != name):
+        new_switch = False
+        for service, (write, notify) in SWITCHES.items():
+            if any(s.uuid == service for s in client.services):
+                link.control = (service, write, notify)
+                new_switch = address not in self._switches
+                self._switches.add(address)
+                break
+        if new_switch or address not in rigs or (name and rigs[address] != name):
             rigs[address] = name or rigs.get(address)
-            await self._store.async_save({"rigs": rigs})
+            await self._save()
+        if new_switch:
+            async_dispatcher_send(self.hass, SIGNAL_RIG, address)
+        if self.stay and link.control:
+            self._watch(address)
+            await self._listen(address)
         if not self._subs:
             self._schedule_release()
+        self._changed()
         return None
 
     async def _disconnect(self, address: str) -> None:
@@ -238,7 +313,119 @@ class Bridge:
         except BleakError as e:
             _LOG.debug("Disconnecting %s: %s", address, e)
         self._emit({"type": "disconnected", "device": address})
+        self._changed()
         return None
+
+    # ---- a Switch kept without a panel -------------------------------------------------------
+
+    async def start(self) -> None:
+        """At startup: wait for the remembered Switches to show up."""
+        await self._remembered()
+        if self.stay and "bluetooth" in self.hass.config.components:
+            for address in self._switches:
+                self._watch(address)
+
+    async def switch_rigs(self) -> dict[str, str | None]:
+        rigs = await self._remembered()
+        return {a: rigs.get(a) for a in sorted(self._switches)}
+
+    @callback
+    def listen(self, changed: Callable[[], None]) -> CALLBACK_TYPE:
+        """Entities: called when a rig connects, drops, or starts or stops heating."""
+        self._listeners.add(changed)
+        return lambda: self._listeners.discard(changed)
+
+    @callback
+    def _changed(self) -> None:
+        for changed in list(self._listeners):
+            changed()
+
+    def connected(self, address: str) -> bool:
+        link = self.links.get(address)
+        return bool(link and link.control and link.client.is_connected)
+
+    def heating(self, address: str) -> bool:
+        link = self.links.get(address)
+        return bool(link and link.status and link.status[7] == ON and time.monotonic() - link.status_at <= STALE_S)
+
+    async def set_stay(self, on: bool) -> None:
+        await self._remembered()
+        self.stay = on
+        await self._save()
+        if on:
+            self._paused.clear()
+            for address in self._switches:
+                self._watch(address)
+                if self.connected(address):
+                    await self._listen(address)
+        else:
+            for address in list(self._watching):
+                self._unwatch(address)
+            if not self._subs:
+                self._schedule_release()
+        self._changed()
+
+    @callback
+    def _watch(self, address: str) -> None:
+        if address in self._watching or "bluetooth" not in self.hass.config.components:
+            return
+
+        @callback
+        def heard(_info: Any, _change: Any) -> None:
+            # A Switch only advertises when it is awake and nobody holds it.
+            if self.stay and address not in self.links and address not in self._busy and address not in self._paused:
+                self._busy.add(address)
+                self.hass.async_create_task(self._take(address), f"sesh take {address}")
+
+        self._watching[address] = bluetooth.async_register_callback(
+            self.hass, heard, {"address": address, "connectable": True}, bluetooth.BluetoothScanningMode.ACTIVE
+        )
+
+    @callback
+    def _unwatch(self, address: str) -> None:
+        if stop := self._watching.pop(address, None):
+            stop()
+
+    async def _take(self, address: str) -> None:
+        try:
+            await self._connect(address)
+            link = self.links.get(address)
+            if link and link.control:
+                # The clock frame is the rig's "I'm here": the app sends it first too.
+                now = datetime.now()
+                await self._send(address, bytes([CLOCK, 9, now.year >> 8, now.year & 0xFF, now.month, now.day, now.hour, now.minute, CLOCK]))
+        except BleError as e:
+            _LOG.debug("Taking %s back: %s", address, e)
+        finally:
+            self._busy.discard(address)
+
+    async def _listen(self, address: str) -> None:
+        """Follow the rig's status ourselves, so it is there with no page open."""
+        link = self.links[address]
+        service, _write, notify = link.control
+        try:
+            await self._notify({"device": address, "service": service, "characteristic": notify, "on": True})
+        except BleError as e:
+            _LOG.debug("Following %s: %s", address, e)
+
+    async def _send(self, address: str, frame: bytes) -> None:
+        link = self._link(address)
+        service, write, _notify = link.control
+        char = self._characteristics(address, service, write)[0]
+        await self._write(
+            {"device": address, "service": service, "characteristic": write, "value": list(frame), "withResponse": "write" in char.properties}
+        )
+
+    async def session(self, address: str, heat: bool) -> None:
+        """Start or stop a dab on the profile the rig is on."""
+        link = self.links.get(address)
+        if link is None or not link.control or not link.client.is_connected:
+            raise BleError("NetworkError", "The rig isn't connected to Home Assistant. Wake it and try again.")
+        if link.status is None or time.monotonic() - link.status_at > STALE_S:
+            raise BleError("InvalidStateError", "No fresh status from the rig yet. Give it a second.")
+        if heat == (link.status[7] == ON):
+            return
+        await self._send(address, settings_frame(link.status, heat))
 
     def _link(self, address: str) -> Link:
         link = self.links.get(address)
@@ -307,10 +494,17 @@ class Bridge:
         link = self._link(msg["device"])
         if msg["on"] == (key in link.notifying):
             return None
+        if not msg["on"] and self.stay and link.control and msg["characteristic"] == link.control[2]:
+            return None  # the page is done with it, the buttons are not
 
         @callback
         def changed(_char: BleakGATTCharacteristic, data: bytearray) -> None:
             self._emit({"type": "value", "key": key, "value": list(data)})
+            if link.control and is_status(data):
+                was = link.status
+                link.status, link.status_at = bytes(data), time.monotonic()
+                if was is None or was[7] != data[7]:
+                    self._changed()
 
         if msg["on"]:
             await self._gatt(msg, "Subscribing", lambda client, c: client.start_notify(c, changed))
@@ -325,8 +519,8 @@ class Bridge:
 
 
 @callback
-def async_setup(hass: HomeAssistant) -> None:
-    bridge = Bridge(hass)
+def async_setup(hass: HomeAssistant) -> Bridge:
+    bridge = hass.data[DATA] = Bridge(hass)
 
     @websocket_api.websocket_command({vol.Required("type"): "sesh/ble/info"})
     @callback
@@ -369,3 +563,4 @@ def async_setup(hass: HomeAssistant) -> None:
 
     for command in (info, call, subscribe):
         websocket_api.async_register_command(hass, command)
+    return bridge

@@ -89,8 +89,14 @@ and pick yours from the list. The rig has to be near the adapter or a proxy, not
 device you're browsing on, so it works from any browser and from the Home Assistant app.
 
 - ESPHome proxies need `active: true` to connect to a rig (listening alone isn't enough).
-- A rig takes one connection at a time. Close the Puffco and Dr. Dabber apps first, and
-  Home Assistant lets the rig go about 20 seconds after you close the Sesh panel, so your
-  phone can have it again.
+- A rig takes one connection at a time. Close the Puffco and Dr. Dabber apps first. A Peak
+  is let go about 20 seconds after you close the Sesh panel, so your phone can have it again.
+- A Dr. Dabber Switch stays with Home Assistant after the panel closes, and is picked up
+  again whenever it wakes. Each Switch gets a **Start dab** and a **Stop dab** button
+  (dashboards, automations, voice), which work with no panel open. Start dab heats the rig
+  on the profile it is on, so only press it with the rig in front of you.
+- To hand a Switch back to your phone, turn off **Stay connected** (under the Sesh account's
+  device, Configuration). A dab started from a button with no panel open shows up in Sesh's
+  counts the next time the app connects to the rig.
 - Without Bluetooth in Home Assistant, the panel uses the browser's own Bluetooth instead
   (Chrome and Edge on a computer).
