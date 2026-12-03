@@ -26,7 +26,7 @@ except ImportError as err:  # no Bluetooth libraries in this install: the panel 
     ble = None
 
 PLATFORMS = [Platform.SENSOR, Platform.EVENT, Platform.BUTTON, Platform.SWITCH]
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 type SeshConfigEntry = ConfigEntry[SeshCoordinator]

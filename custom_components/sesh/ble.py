@@ -168,7 +168,8 @@ class Bridge:
     @callback
     def _schedule_release(self) -> None:
         self._cancel_release()
-        if self.links:
+        # Only for a rig that would be let go: a kept Switch needs no timer.
+        if any(not (self.stay and link.control) for link in self.links.values()):
             self._release = async_call_later(self.hass, RELEASE_AFTER_S, self._let_go)
 
     @callback
@@ -354,6 +355,9 @@ class Bridge:
         await self._save()
         if on:
             self._paused.clear()
+            self._cancel_release()
+            if not self._subs:
+                self._schedule_release()
             for address in self._switches:
                 self._watch(address)
                 if self.connected(address):
