@@ -11,7 +11,8 @@ let go after a short wait (long enough for a page reload) so a phone can have it
 
 A Dr. Dabber Switch is the exception while "Stay connected" is on (the default): Home Assistant
 keeps it, and takes it back whenever it wakes, so the Start dab and Stop dab buttons work with
-no panel open. Frames: part B of docs/PROTOCOL.md in the Sesh repo.
+no panel open. Home Assistant only reports an advertisement that changed, and a Switch that drops
+and comes back says the same thing as before, so a kept Switch is also looked for on a timer. Frames: part B of docs/PROTOCOL.md in the Sesh repo.
 """
 from __future__ import annotations
 
@@ -20,7 +21,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Callable
 
 import bleak_retry_connector
@@ -31,9 +32,10 @@ from bleak.backends.service import BleakGATTService
 from bleak.exc import BleakError
 
 from homeassistant.components import bluetooth, websocket_api
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_send
-from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.storage import Store
 
 from .const import DOMAIN
@@ -65,6 +67,9 @@ SWITCHES = {
 STATUS, SETTINGS, CLOCK, ON = 0xA9, 0xB9, 0xB1, 0xAA
 # The settings frame rewrites everything, so it is only built from a status this fresh.
 STALE_S = 30
+# How often a kept Switch that isn't connected is looked for, and how lately it has to have been heard.
+RETAKE_EVERY_S = 15
+HEARD_WITHIN_S = 30
 DATA = f"{DOMAIN}_ble"
 SIGNAL_RIG = f"{DOMAIN}_switch_rig"
 COMMANDS = ("scan", "getDevices", "connect", "disconnect", "forget", "services", "characteristics", "read", "write", "notify")
@@ -140,8 +145,9 @@ class Bridge:
         self._switches: set[str] = set()
         self.stay = True
         self._watching: dict[str, CALLBACK_TYPE] = {}
+        self._retaking: CALLBACK_TYPE | None = None
         self._busy: set[str] = set()
-        # Rigs the page let go on purpose: not taken back until a panel connects them again.
+        # Rigs the page let go: not taken back while a panel is open, unless it connects them again.
         self._paused: set[str] = set()
         self._listeners: set[Callable[[], None]] = set()
 
@@ -156,6 +162,8 @@ class Bridge:
         def unsubscribe() -> None:
             self._subs.discard(send)
             if not self._subs:
+                # The page also hangs up after its own failed reconnect: that only holds while it is open.
+                self._paused.clear()
                 self._schedule_release()
 
         return unsubscribe
@@ -377,18 +385,43 @@ class Bridge:
         @callback
         def heard(_info: Any, _change: Any) -> None:
             # A Switch only advertises when it is awake and nobody holds it.
-            if self.stay and address not in self.links and address not in self._busy and address not in self._paused:
-                self._busy.add(address)
-                self.hass.async_create_task(self._take(address), f"sesh take {address}")
+            self._want(address)
 
         self._watching[address] = bluetooth.async_register_callback(
             self.hass, heard, {"address": address, "connectable": True}, bluetooth.BluetoothScanningMode.ACTIVE
         )
+        if self._retaking is None:
+            self._retaking = async_track_time_interval(self.hass, self._retake, timedelta(seconds=RETAKE_EVERY_S))
+            self.hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, self._stop_retaking)
 
     @callback
     def _unwatch(self, address: str) -> None:
         if stop := self._watching.pop(address, None):
             stop()
+        if not self._watching:
+            self._stop_retaking()
+
+    @callback
+    def _stop_retaking(self, _event: Any = None) -> None:
+        if self._retaking:
+            self._retaking()
+            self._retaking = None
+
+    @callback
+    def _want(self, address: str) -> None:
+        if self.stay and address not in self.links and address not in self._busy and address not in self._paused:
+            self._busy.add(address)
+            self.hass.async_create_task(self._take(address), f"sesh take {address}")
+
+    @callback
+    def _retake(self, _now: Any) -> None:
+        """The callback above misses a Switch whose advertisement didn't change, and a take that failed."""
+        for address in list(self._watching):
+            if address in self.links:
+                continue
+            info = bluetooth.async_last_service_info(self.hass, address, connectable=True)
+            if info is not None and time.monotonic() - info.time <= HEARD_WITHIN_S:
+                self._want(address)
 
     async def _take(self, address: str) -> None:
         try:

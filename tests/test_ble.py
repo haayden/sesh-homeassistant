@@ -22,7 +22,8 @@ RX = "0000fec2-0000-1000-8000-00805f9b34fb"
 
 def info(address, name, services=(), makers=(), rssi=-60, source="proxy1"):
     return SimpleNamespace(
-        address=address, name=name, rssi=rssi, source=source, service_uuids=list(services), manufacturer_data={m: b"" for m in makers}
+        address=address, name=name, rssi=rssi, source=source, service_uuids=list(services), manufacturer_data={m: b"" for m in makers},
+        time=ble.time.monotonic(),
     )
 
 
@@ -71,6 +72,9 @@ def radio():
         return lambda: heard.pop(matcher["address"], None)
 
     async def connect(client_class, device, name, disconnected_callback=None, **kw):
+        if rigs.get("fail"):
+            rigs["fail"] -= 1
+            raise BleakError("no free connection slot")
         rigs[device.address] = FakeRig(disconnected_callback)
         return rigs[device.address]
 
@@ -79,6 +83,7 @@ def radio():
         info("11:22:33:44:55:66", "PACKS PEAK PRO", makers=[3075], rssi=-80),
         info("99:99:99:99:99:99", "99:99:99:99:99:99", rssi=-40),
     ]
+    rigs["seen"] = seen
     with (
         patch.object(ble.bluetooth, "async_discovered_service_info", return_value=seen),
         patch.object(ble.bluetooth, "async_scanner_count", return_value=1),
@@ -269,6 +274,62 @@ async def test_a_switch_is_taken_back_when_it_wakes(hass, ws, radio):
     # Stay connected off: nobody is listening for it any more.
     await bridge.set_stay(False)
     assert RIG not in radio["heard"]
+
+
+async def tick(hass):
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=ble.RETAKE_EVERY_S + 1))
+    await hass.async_block_till_done()
+
+
+async def test_a_switch_is_taken_back_when_its_advertisement_is_the_same_as_before(hass, ws, radio):
+    # Home Assistant only calls back for an advertisement that changed. A Switch that drops and comes
+    # straight back says the same thing as before, so nothing calls: it is looked for on a timer too.
+    bridge = ws.bridge
+    await ws.call("connect", device=RIG)
+    first = radio[RIG]
+    await first.disconnect()
+    assert not bridge.connected(RIG)
+
+    await tick(hass)
+    assert radio[RIG] is not first and bridge.connected(RIG)
+    assert RX in radio[RIG].listeners
+
+    # Quiet for a while (asleep): no connection is tried on a rig nobody hears.
+    await radio[RIG].disconnect()
+    radio["seen"][0].time -= ble.HEARD_WITHIN_S + 1
+    radio["fail"] = 1
+    await tick(hass)
+    assert not bridge.connected(RIG) and radio["fail"] == 1
+
+
+async def test_a_failed_take_is_tried_again(hass, ws, radio):
+    bridge = ws.bridge
+    await ws.call("connect", device=RIG)
+    await radio[RIG].disconnect()
+    radio["fail"] = 1
+    radio["heard"][RIG](None, None)
+    await hass.async_block_till_done()
+    assert not bridge.connected(RIG)
+
+    await tick(hass)
+    assert bridge.connected(RIG)
+
+
+async def test_a_switch_the_page_let_go_is_taken_back_once_the_panel_closes(hass, ws, radio):
+    # The page hangs up after its own failed reconnect too. That must not strand the rig.
+    bridge = ws.bridge
+    await ws.send_json_auto_id({"type": "sesh/ble/subscribe"})
+    sub = (await ws.receive_json())["id"]
+    await ws.call("connect", device=RIG)
+    await ws.call("disconnect", device=RIG)
+    await tick(hass)
+    assert not bridge.connected(RIG)  # the panel is open: left alone
+
+    await ws.send_json_auto_id({"type": "unsubscribe_events", "subscription": sub})
+    while (await ws.receive_json()).get("type") != "result":
+        pass
+    await tick(hass)
+    assert bridge.connected(RIG)
 
 
 async def test_the_buttons_and_the_stay_connected_switch(hass, ws, radio):
